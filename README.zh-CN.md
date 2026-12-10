@@ -13,6 +13,10 @@
   · 需要 macOS 14 或更新版本 · 支持 Apple 芯片和 Intel
 </p>
 
+<p align="center">
+  <img src="Docs/images/main-window.png" width="820" alt="GitSync 主窗口：左侧是同步中的仓库，右侧是同步状态和文件改动对比">
+</p>
+
 ## 能做什么
 
 - **自动同步**：每隔几分钟自动上传本机修改、下载其他 Mac 的修改，在菜单栏后台运行。

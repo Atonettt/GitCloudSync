@@ -75,6 +75,14 @@ enum DeletionOutcome {
     case needsDeleteScope
 }
 
+/// A folder inside a repository was chosen; GitSync can only sync the repository as a whole.
+struct RootConfirmation: Identifiable {
+    let id = UUID()
+    let selectedName: String
+    let info: RepositoryInfo
+    let autoSync: Bool
+}
+
 struct AppAlert: Identifiable {
     let id = UUID()
     let title: String
@@ -101,8 +109,11 @@ final class AppModel {
     /// Version history shown in place of the repository browser in the main window.
     var historyRequest: HistoryRequest?
     var alert: AppAlert? {
-        didSet { if alert == nil { showNextCreation() } }
+        didSet { if alert == nil { showNextRootConfirmation(); showNextCreation() } }
     }
+    /// "Add the whole repository?" after a folder inside a repository was chosen.
+    var rootConfirmation: RootConfirmation?
+    @ObservationIgnored private var pendingRootConfirmations: [RootConfirmation] = []
     /// Plain folders waiting for the "create on GitHub" sheet, one at a time.
     @ObservationIgnored private var pendingCreations: [URL] = []
 
@@ -220,7 +231,11 @@ final class AppModel {
 
     // MARK: - Repositories
 
-    func addRepositories(urls: [URL]) async {
+    /// Adds the repositories containing `urls`. `autoSync` is the new repositories' switch: on, they
+    /// sync right away like any switch turned on; off, they are only added.
+    /// A folder inside a repository is not added right away: GitSync can only sync the whole
+    /// repository, so the user first confirms adding its root (see `rootConfirmation`).
+    func addRepositories(urls: [URL], autoSync: Bool = true) async {
         guard let git = gitEnvironment else {
             alert = AppAlert(title: String(localized: "无法添加仓库"), message: gitProblem ?? String(localized: "未找到 Git"))
             return
@@ -245,29 +260,14 @@ final class AppModel {
                     problems.append(String(localized: "「\(url.lastPathComponent)」已经在列表中。"))
                     continue
                 }
-                var config = RepositoryConfig(
-                    path: info.topLevelPath,
-                    displayName: URL(fileURLWithPath: info.topLevelPath).lastPathComponent
-                )
-                config.bookmark = RepositoryLocator.bookmark(for: URL(fileURLWithPath: info.topLevelPath))
-                config.knownRemote = info.remoteURL
-                repositories.append(config)
-                added.append(config.id)
-                runtime[config.id, default: RepoRuntime()].info = info
-                var detail = String(localized: "路径：\(info.topLevelPath)\n分支：\(info.branch ?? String(localized: "（分离 HEAD）"))\n远程：\(info.remoteURL ?? String(localized: "未配置"))")
-                detail += String(localized: "\n未提交修改：\(info.changedFiles) 个，领先 \(info.ahead)，落后 \(info.behind)")
-                log(config.id, String(localized: "添加仓库"), .success, String(localized: "已添加仓库 \(config.displayName)"), detail: detail)
                 if info.topLevelPath != url.standardizedFileURL.path && info.topLevelPath != url.resolvingSymlinksInPath().path {
-                    problems.append(String(localized: "「\(url.lastPathComponent)」位于仓库内部，已改为添加仓库根目录：\(info.topLevelPath)"))
+                    // A folder inside a repository: ask before widening to the whole repository.
+                    if !pendingRootConfirmations.contains(where: { $0.info.topLevelPath == info.topLevelPath }) {
+                        pendingRootConfirmations.append(RootConfirmation(selectedName: url.lastPathComponent, info: info, autoSync: autoSync))
+                    }
+                    continue
                 }
-                if info.remoteURL == nil {
-                    problems.append(String(localized: "「\(config.displayName)」没有配置远程 origin，请先在 GitHub Desktop 中发布（Publish）后再同步。"))
-                } else if !info.isGitHubRemote {
-                    problems.append(String(localized: "「\(config.displayName)」的远程不是 GitHub（\(info.remoteURL ?? "")），将使用系统凭据进行同步。"))
-                }
-                if let op = info.inProgressOperation {
-                    problems.append(String(localized: "「\(config.displayName)」有未完成的\(op.displayName)，需要先处理才能同步。"))
-                }
+                added.append(insertRepository(info, autoSync: autoSync, problems: &problems))
             } catch let failure as SyncFailure where failure.kind == .notARepository {
                 pendingCreations.append(url)
             } catch let failure as SyncFailure {
@@ -277,13 +277,76 @@ final class AppModel {
             }
         }
         persist()
-        // A new repository's switch starts on, so it syncs right away like any switch turned on.
+        // A switch turned on syncs right away, as when the user turns it on.
         for id in added where repository(id)?.autoSyncEnabled == true {
             sync(id, trigger: .enabled)
         }
         if !problems.isEmpty {
             alert = AppAlert(title: String(localized: "添加仓库"), message: problems.joined(separator: "\n\n"))
         }
+        showNextRootConfirmation()
+        showNextCreation()
+    }
+
+    /// Creates the list entry for an inspected repository root and notes what needs attention.
+    private func insertRepository(_ info: RepositoryInfo, autoSync: Bool, problems: inout [String]) -> UUID {
+        var config = RepositoryConfig(
+            path: info.topLevelPath,
+            displayName: URL(fileURLWithPath: info.topLevelPath).lastPathComponent,
+            autoSyncEnabled: autoSync
+        )
+        config.bookmark = RepositoryLocator.bookmark(for: URL(fileURLWithPath: info.topLevelPath))
+        config.knownRemote = info.remoteURL
+        repositories.append(config)
+        runtime[config.id, default: RepoRuntime()].info = info
+        var detail = String(localized: "路径：\(info.topLevelPath)\n分支：\(info.branch ?? String(localized: "（分离 HEAD）"))\n远程：\(info.remoteURL ?? String(localized: "未配置"))")
+        detail += String(localized: "\n未提交修改：\(info.changedFiles) 个，领先 \(info.ahead)，落后 \(info.behind)")
+        log(config.id, String(localized: "添加仓库"), .success, String(localized: "已添加仓库 \(config.displayName)"), detail: detail)
+        if info.remoteURL == nil {
+            problems.append(String(localized: "「\(config.displayName)」没有配置远程 origin，请先在 GitHub Desktop 中发布（Publish）后再同步。"))
+        } else if !info.isGitHubRemote {
+            problems.append(String(localized: "「\(config.displayName)」的远程不是 GitHub（\(info.remoteURL ?? "")），将使用系统凭据进行同步。"))
+        }
+        if let op = info.inProgressOperation {
+            problems.append(String(localized: "「\(config.displayName)」有未完成的\(op.displayName)，需要先处理才能同步。"))
+        }
+        return config.id
+    }
+
+    // MARK: - Adding a repository root after a subfolder was chosen
+
+    /// Shows the next "add the whole repository?" question once nothing else is on screen.
+    func showNextRootConfirmation() {
+        guard rootConfirmation == nil, activeSheet == nil, alert == nil, !pendingRootConfirmations.isEmpty else { return }
+        rootConfirmation = pendingRootConfirmations.removeFirst()
+    }
+
+    /// The user agreed to add the whole repository containing the folder they chose.
+    func confirmRoot(_ request: RootConfirmation) {
+        guard rootConfirmation?.id == request.id else { return }
+        rootConfirmation = nil
+        var problems: [String] = []
+        if repositories.contains(where: { $0.path == request.info.topLevelPath }) {
+            problems.append(String(localized: "「\(URL(fileURLWithPath: request.info.topLevelPath).lastPathComponent)」已经在列表中。"))
+        } else {
+            let id = insertRepository(request.info, autoSync: request.autoSync, problems: &problems)
+            persist()
+            if request.autoSync { sync(id, trigger: .enabled) }
+        }
+        if !problems.isEmpty {
+            alert = AppAlert(title: String(localized: "添加仓库"), message: problems.joined(separator: "\n\n"))
+        }
+        showNextRootConfirmation()
+        showNextCreation()
+    }
+
+    /// The user declined: nothing is saved and nothing syncs.
+    func cancelRoot(_ request: RootConfirmation) {
+        guard rootConfirmation?.id == request.id else { return }
+        rootConfirmation = nil
+        log(nil, String(localized: "添加仓库"), .info,
+            String(localized: "未添加「\(request.selectedName)」所在的仓库 \(request.info.topLevelPath)"))
+        showNextRootConfirmation()
         showNextCreation()
     }
 
@@ -291,7 +354,7 @@ final class AppModel {
 
     /// Presents the next queued "create on GitHub" sheet once nothing else is on screen.
     func showNextCreation() {
-        guard activeSheet == nil, alert == nil, !pendingCreations.isEmpty else { return }
+        guard activeSheet == nil, alert == nil, rootConfirmation == nil, !pendingCreations.isEmpty else { return }
         activeSheet = .createRepository(pendingCreations.removeFirst())
     }
 
@@ -869,7 +932,7 @@ final class AppModel {
         } catch {
             return (error as? SyncFailure)?.message ?? error.localizedDescription
         }
-        await addRepositories(urls: [destination])
+        await addRepositories(urls: [destination], autoSync: autoSync)
         guard let added = repositories.first(where: { RepositoryCreator.canonicalPath($0.path) == RepositoryCreator.canonicalPath(destination.path) }) else {
             return nil
         }
@@ -877,7 +940,6 @@ final class AppModel {
             String(localized: "已从 GitHub 下载 \(repository.fullName) 到 \(destination.path)"))
         // Show it in the main window (the sidebar keeps its selection in this default).
         UserDefaults.standard.set(added.id.uuidString, forKey: "repositoryList.selection")
-        if autoSync { setAutoSync(true, for: added.id) }
         Task { await refreshUsage(added.id, force: true) }
         return nil
     }

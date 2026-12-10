@@ -612,6 +612,14 @@ public struct SyncEngine: Sendable {
             }
         }
 
+        let reincluded = try await locallyExcludedFiles(among: entries.filter(\.isUntracked).map(\.path), session: session)
+        if !reincluded.isEmpty {
+            excluded += reincluded
+            let list = reincluded.prefix(10).joined(separator: String(localized: "、"))
+            let more = reincluded.count > 10 ? String(localized: " 等 \(reincluded.count) 个文件") : ""
+            session.warnings.append(String(localized: "「\(list)」\(more)被仓库的 .gitignore 重新包含，但本机设置为不上传，已跳过（文件保留在本地）。"))
+        }
+
         var addArgs = ["add", "-A", "--", "."]
         addArgs += excluded.map { ":(exclude,literal)\($0)" }
         _ = try await gitChecked(addArgs, stage: .stage, session: session, timeout: options.localTimeout * 3)
@@ -627,12 +635,32 @@ public struct SyncEngine: Sendable {
         return files.count
     }
 
+    /// Untracked files that GitSync's "do not upload" setting matches but that Git would still add,
+    /// because the repository's .gitignore re-includes them (a `!pattern` outranks
+    /// .git/info/exclude). The setting promises such files stay on this Mac, so it wins.
+    private func locallyExcludedFiles(among untracked: [String], session: SyncSession) async throws -> [String] {
+        let patterns = options.ignorePatterns
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !untracked.isEmpty, !patterns.isEmpty else { return [] }
+        let rulesFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gitsync-exclude-\(UUID().uuidString).txt")
+        try (patterns.joined(separator: "\n") + "\n").write(to: rulesFile, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: rulesFile) }
+        // Only the setting's rules here (no --exclude-standard), so .gitignore cannot re-include.
+        let matched = try await gitChecked(["ls-files", "-z", "--others", "--ignored", "--exclude-from=\(rulesFile.path)"],
+                                           stage: .stage, session: session, timeout: options.localTimeout)
+        let local = Set(matched.stdoutData.split(separator: 0).map { String(decoding: $0, as: UTF8.self) })
+        return untracked.filter { local.contains($0) }.sorted()
+    }
+
     /// Checks out GitHub's branch in a repository without commits. Git refuses to overwrite
     /// local files, so nothing on disk is lost: files that clash stop the sync with an
     /// explanation, and other local files stay as changes to be committed on top.
     private func adoptRemoteBranch(_ upstream: String, session: SyncSession) async throws -> (branch: String, downloaded: Int) {
         let (_, remoteBranch) = Self.split(upstream: upstream)
-        let args = ["checkout", "--quiet", "-B", remoteBranch, "--track", upstream]
+        try await protectIgnoredFiles(from: upstream, session: session)
+        let args = ["checkout", "--quiet", "--no-overwrite-ignore", "-B", remoteBranch, "--track", upstream]
         let result = try await git(args, stage: .merge, session: session, timeout: options.localTimeout)
         guard result.succeeded else {
             throw SyncFailure(kind: .unbornWithRemote, stage: .merge, command: "git " + args.joined(separator: " "),
@@ -645,13 +673,14 @@ public struct SyncEngine: Sendable {
     private func merge(upstream: String, localAhead: Int, session: SyncSession) async throws {
         let before = try await git(["rev-parse", "--verify", "--quiet", "HEAD"], stage: .merge, session: session)
             .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        try await protectIgnoredFiles(from: upstream, session: session)
         if localAhead == 0 {
-            _ = try await gitChecked(["merge", "--ff-only", "--quiet", upstream], stage: .merge, session: session,
+            _ = try await gitChecked(["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", upstream], stage: .merge, session: session,
                                      timeout: options.localTimeout)
             try await recordDownloadedPaths(since: before, session: session)
             return
         }
-        let args = ["merge", "--no-edit", "-m", String(localized: "GitSync：合并来自 GitHub 的更新（\(options.machineName)）"), upstream]
+        let args = ["merge", "--no-edit", "--no-overwrite-ignore", "-m", String(localized: "GitSync：合并来自 GitHub 的更新（\(options.machineName)）"), upstream]
         let result = try await git(args, stage: .merge, session: session, timeout: options.localTimeout,
                                    extraConfig: try await identityConfig())
         guard !result.succeeded else {
@@ -666,6 +695,35 @@ public struct SyncEngine: Sendable {
             throw ConflictDetected(files: conflicts)
         }
         throw SyncFailure.from(result, stage: .merge, command: "git merge --no-edit \(upstream)")
+    }
+
+    /// Git treats ignored files as expendable: a merge or checkout silently replaces a local
+    /// ignored file when GitHub brings a tracked file of the same name, and the local content was
+    /// never committed, so it could not be recovered. Stop before that happens. (The merge and
+    /// checkout also pass --no-overwrite-ignore as a backstop.) The local file is not renamed
+    /// automatically: a renamed copy might no longer match the ignore rule and would be uploaded.
+    private func protectIgnoredFiles(from upstream: String, session: SyncSession) async throws {
+        let hasHead = try await git(["rev-parse", "--verify", "--quiet", "HEAD"], stage: .merge, session: session).succeeded
+        let incomingArgs = hasHead
+            ? ["diff", "--name-only", "--no-renames", "-z", "--diff-filter=A", "HEAD", upstream]
+            : ["ls-tree", "-r", "--name-only", "-z", upstream]
+        let incoming = try await gitChecked(incomingArgs, stage: .merge, session: session, timeout: options.localTimeout)
+        let incomingPaths = Set(incoming.stdoutData.split(separator: 0).map { String(decoding: $0, as: UTF8.self) })
+        guard !incomingPaths.isEmpty else { return }
+        let ignored = try await gitChecked(["ls-files", "-z", "--others", "--ignored", "--exclude-standard"],
+                                           stage: .merge, session: session, timeout: options.localTimeout)
+        let clashes = ignored.stdoutData.split(separator: 0)
+            .map { String(decoding: $0, as: UTF8.self) }
+            .filter { incomingPaths.contains($0) }
+            .sorted()
+        guard !clashes.isEmpty else { return }
+        let list = clashes.prefix(10).joined(separator: String(localized: "、"))
+        let more = clashes.count > 10 ? String(localized: " 等 \(clashes.count) 个文件") : ""
+        throw SyncFailure(
+            kind: .mergeBlocked, stage: .merge,
+            message: String(localized: "GitHub 上新增了与本机「不上传」文件同名的文件：\(list)\(more)"),
+            suggestion: String(localized: "这些本机文件从未上传，被覆盖后无法找回，所以同步已暂停。请先把本机的这些文件改名或移出仓库，再重新同步。")
+        )
     }
 
     /// Notes the files a merge changed on disk (for refreshing documents open in other apps).

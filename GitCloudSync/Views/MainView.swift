@@ -60,7 +60,7 @@ struct MainView: View {
             Task { await model.addRepositories(urls: folders) }
             return true
         } isTargeted: { dropTargeted = $0 }
-        .sheet(item: $model.activeSheet, onDismiss: { model.showNextCreation() }) { sheet in
+        .sheet(item: $model.activeSheet, onDismiss: { model.showNextRootConfirmation(); model.showNextCreation() }) { sheet in
             switch sheet {
             case .errorDetail(let id): ErrorDetailView(repoID: id)
             case .conflicts(let id): ConflictResolutionView(repoID: id)
@@ -74,6 +74,33 @@ struct MainView: View {
         .alert(item: $model.alert) { alert in
             Alert(title: Text(alert.title), message: Text(alert.message), dismissButton: .default(Text("好")))
         }
+        .confirmationDialog(
+            "添加整个仓库？",
+            isPresented: Binding(get: { model.rootConfirmation != nil },
+                                 set: { presented in
+                                     // Escape or a click outside. Deferred so a button's own action,
+                                     // which may run after this, still decides.
+                                     guard !presented, let request = model.rootConfirmation else { return }
+                                     DispatchQueue.main.async { model.cancelRoot(request) }
+                                 }),
+            titleVisibility: .visible,
+            presenting: model.rootConfirmation
+        ) { request in
+            Button("添加整个仓库") { model.confirmRoot(request) }
+            Button("取消", role: .cancel) { model.cancelRoot(request) }
+        } message: { request in
+            Text(Self.rootConfirmationMessage(request))
+        }
+    }
+
+    static func rootConfirmationMessage(_ request: RootConfirmation) -> String {
+        let info = request.info
+        var text = String(localized: "「\(request.selectedName)」位于一个 Git 仓库内部。GitSync 只能同步整个仓库，仓库里所有未提交的修改都会被提交并上传到 GitHub。")
+        text += "\n\n" + String(localized: "仓库：\(info.topLevelPath)")
+        text += "\n" + String(localized: "远程：\(info.remoteURL ?? String(localized: "未配置"))")
+        text += "\n" + String(localized: "未提交修改：\(info.changedFiles) 个")
+        if !request.autoSync { text += "\n" + String(localized: "添加后不会自动同步。") }
+        return text
     }
 }
 

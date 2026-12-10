@@ -2,6 +2,14 @@
 
 All notable changes to GitSync are documented here.
 
+## [Unreleased]
+
+### Fixed
+- Turning off "Turn on Auto Sync after downloading" now really leaves the new repository paused; it no longer syncs right after the download (#1).
+- Adding a folder that sits inside a repository now asks first, showing the repository root, its remote and how many changes it has, before adding and syncing the whole repository. Cancelling adds nothing (#2).
+- Downloading from GitHub never deletes the destination folder. If files appeared there during the download, they are kept and the download stops with a message (#3).
+- Files kept on this Mac by "Files not to upload" are protected: when GitHub brings a file with the same name, the sync pauses instead of overwriting the local file, and a repository `.gitignore` that re-includes such a file no longer gets it uploaded (#4).
+
 ## [1.3.0] - 2026-11-06
 
 ### Added

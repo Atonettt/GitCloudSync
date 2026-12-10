@@ -191,8 +191,9 @@ public struct RepositoryCreator: Sendable {
         guard result.succeeded else {
             throw SyncFailure.from(result, stage: .fetch, command: "git clone \(remoteURL)")
         }
-        if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
-        try fm.moveItem(at: staging, to: destination)
+        // The emptiness check above was made before the clone; the folder may have been written to
+        // since. Never delete it recursively: see moveIntoPlace.
+        try Self.moveIntoPlace(staging, to: destination)
         Self.clearHiddenFlag(in: destination)
         try await prepare(folder: destination, remoteURL: remoteURL, identity: identity, ignorePatterns: ignorePatterns)
     }
@@ -208,6 +209,42 @@ public struct RepositoryCreator: Sendable {
     }
 
     // MARK: - Helpers
+
+    /// Moves a finished download to `destination` without ever replacing anything there. An
+    /// existing destination is removed only while it is still an empty folder (`rmdir` refuses a
+    /// folder with content, a file or a link), and the move itself refuses to overwrite, so
+    /// whatever appeared at the destination during the download is left untouched.
+    static func moveIntoPlace(_ source: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        // attributesOfItem does not follow a final symbolic link.
+        if let attrs = try? fm.attributesOfItem(atPath: destination.path) {
+            if (attrs[.type] as? FileAttributeType) == .typeDirectory {
+                // Finder may have written its own .DS_Store meanwhile; that one file is not the user's.
+                let dsStore = destination.appendingPathComponent(".DS_Store")
+                if let ds = try? fm.attributesOfItem(atPath: dsStore.path),
+                   (ds[.type] as? FileAttributeType) == .typeRegular {
+                    _ = unlink(dsStore.path)
+                }
+            }
+            guard rmdir(destination.path) == 0 else { throw destinationChanged(destination) }
+        }
+        if renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
+        let code = errno
+        if code == EEXIST || code == ENOTEMPTY { throw destinationChanged(destination) }
+        if code == ENOTSUP || code == EINVAL {
+            // Volumes without exclusive rename: check, then a plain rename (which never replaces a
+            // folder with content either).
+            guard (try? fm.attributesOfItem(atPath: destination.path)) == nil else { throw destinationChanged(destination) }
+            if rename(source.path, destination.path) == 0 { return }
+        }
+        throw SyncFailure(kind: .unknown, stage: .fetch,
+                          message: String(localized: "无法把下载内容移到「\(destination.path)」：\(String(cString: strerror(errno)))"))
+    }
+
+    private static func destinationChanged(_ destination: URL) -> SyncFailure {
+        SyncFailure(kind: .unknown, stage: .fetch,
+                    message: String(localized: "「\(destination.path)」在下载期间有了新内容，GitSync 不会覆盖它。请换一个位置重新下载。"))
+    }
 
     /// Files created inside a dot-folder (the download staging folder) can get the Finder "hidden"
     /// flag on some volumes, e.g. an iCloud-managed Desktop, and keep it after the move. Clear it

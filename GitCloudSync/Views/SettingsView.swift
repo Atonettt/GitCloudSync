@@ -208,7 +208,7 @@ struct IgnoreSettingsView: View {
             } header: {
                 Text("不上传的文件（每行一个，gitignore 语法）")
             } footer: {
-                Text("规则写入每个仓库的 .git/info/exclude（仅本机生效，不修改 .gitignore），下次同步时应用。已被 Git 跟踪的文件不受影响。")
+                Text("规则写入每个仓库的 .git/info/exclude（仅本机生效，不修改 .gitignore），下次同步时应用。即使仓库的 .gitignore 重新包含了匹配的文件，也不会上传。已被 Git 跟踪的文件不受影响。若 GitHub 上出现同名文件，同步会暂停而不会覆盖本机文件。")
             }
             Section("大文件") {
                 Stepper("跳过大于 \(model.settings.largeFileLimitMB) MB 的文件",

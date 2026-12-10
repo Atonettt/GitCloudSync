@@ -22,6 +22,10 @@
   <a href="https://github.com/Atonettt/GitCloudSync/releases/latest/download/GitSync.dmg"><b>Download GitSync.dmg</b></a>
 </p>
 
+<p align="center">
+  <img src="Docs/images/main-window.png" width="820" alt="GitSync main window: synced repositories in the sidebar, sync status and file comparison on the right">
+</p>
+
 ---
 
 ## Features
